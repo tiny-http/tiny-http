@@ -220,3 +220,28 @@ fn chunked_threshold() {
     assert_eq!(resp.chunked_threshold(), 32768);
     assert_eq!(resp.with_chunked_threshold(42).chunked_threshold(), 42);
 }
+
+#[test]
+fn unread_body_with_huge_content_length_does_not_allocate_it() {
+    // The declared Content-Length is attacker-controlled. Dropping a request whose body was
+    // never read must not allocate a buffer of that size.
+    let (server, mut client) = support::new_one_server_one_client();
+
+    write!(
+        client,
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9223372036854775807\r\n\r\n"
+    )
+    .unwrap();
+    // No body follows. Closing the write half lets the server's drain reach end of stream.
+    client.shutdown(Shutdown::Write).unwrap();
+
+    let request = server.recv().unwrap();
+    // Respond without touching the body, as a server rejecting the request would.
+    request
+        .respond(tiny_http::Response::from_string("rejected").with_status_code(413))
+        .unwrap();
+
+    let mut content = String::new();
+    client.read_to_string(&mut content).unwrap();
+    assert!(content.starts_with("HTTP/1.1 413"));
+}

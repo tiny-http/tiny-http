@@ -65,9 +65,11 @@ where
 {
     fn drop(&mut self) {
         let mut remaining_to_read = self.size;
+        const DRAIN_CHUNK_LEN: usize = 8192;
 
         while remaining_to_read > 0 {
-            let mut buf = vec![0; remaining_to_read];
+            let chunk_len = remaining_to_read.min(DRAIN_CHUNK_LEN);
+            let mut buf = vec![0; chunk_len];
 
             match self.reader.read(&mut buf) {
                 Err(e) => {
@@ -127,5 +129,93 @@ mod tests {
         let mut string = String::new();
         org_reader.read_to_string(&mut string).unwrap();
         assert_eq!(string, " world");
+    }
+
+    #[test]
+    fn test_drop_drains_large_size_in_bounded_chunks() {
+        use std::cell::RefCell;
+        use std::io::{self, Read};
+        use std::rc::Rc;
+
+        struct RecordingReader {
+            buffer_sizes: Rc<RefCell<Vec<usize>>>,
+        }
+
+        impl Read for RecordingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.buffer_sizes.borrow_mut().push(buf.len());
+                Ok(0)
+            }
+        }
+
+        let buffer_sizes = Rc::new(RefCell::new(Vec::new()));
+        let (equal_reader, signal) = EqualReader::new(
+            RecordingReader {
+                buffer_sizes: buffer_sizes.clone(),
+            },
+            usize::MAX,
+        );
+
+        drop(equal_reader);
+
+        assert_eq!(*buffer_sizes.borrow(), vec![8192]);
+        assert!(matches!(signal.recv().unwrap(), Ok(())));
+    }
+
+    #[test]
+    fn test_drop_shrinks_final_chunk_and_reports_eof() {
+        use std::cell::RefCell;
+        use std::io::{self, Read};
+        use std::rc::Rc;
+
+        struct PartialReader {
+            buffer_sizes: Rc<RefCell<Vec<usize>>>,
+            reads: usize,
+        }
+
+        impl Read for PartialReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.buffer_sizes.borrow_mut().push(buf.len());
+
+                let read_len = if self.reads < 2 { buf.len() } else { 0 };
+                self.reads += 1;
+                buf[..read_len].fill(0);
+                Ok(read_len)
+            }
+        }
+
+        let buffer_sizes = Rc::new(RefCell::new(Vec::new()));
+        let (equal_reader, signal) = EqualReader::new(
+            PartialReader {
+                buffer_sizes: buffer_sizes.clone(),
+                reads: 0,
+            },
+            20_000,
+        );
+
+        drop(equal_reader);
+
+        assert_eq!(*buffer_sizes.borrow(), vec![8192, 8192, 3616]);
+        assert!(matches!(signal.recv().unwrap(), Ok(())));
+    }
+
+    #[test]
+    fn test_drop_reports_read_error() {
+        use std::io::{self, Read};
+
+        struct ErrorReader;
+
+        impl Read for ErrorReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(buf.len(), 8192);
+                Err(io::Error::new(io::ErrorKind::Other, "read failed"))
+            }
+        }
+
+        let (equal_reader, signal) = EqualReader::new(ErrorReader, usize::MAX);
+
+        drop(equal_reader);
+
+        assert!(signal.recv().unwrap().is_err());
     }
 }

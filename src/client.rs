@@ -166,6 +166,9 @@ impl ClientConnection {
                 request::RequestCreationError::ExpectationFailed => {
                     ReadError::ExpectationFailed(version)
                 }
+                // answered with 400, then the connection is closed: we can't tell where the next
+                // request would start
+                request::RequestCreationError::InvalidFraming => ReadError::WrongHeader(version),
             }
         })?;
 

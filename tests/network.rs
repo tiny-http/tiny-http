@@ -245,3 +245,33 @@ fn unread_body_with_huge_content_length_does_not_allocate_it() {
     client.read_to_string(&mut content).unwrap();
     assert!(content.starts_with("HTTP/1.1 413"));
 }
+
+#[test]
+fn ambiguous_body_framing_is_rejected() {
+    // CVE-2026-66752: tiny-http decoded any request with a Transfer-Encoding header as chunked,
+    // while a proxy in front of it could use the Content-Length instead.
+    let requests = [
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\nContent-Length: 5\r\n\r\nhello",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n",
+        "POST / HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ];
+
+    for request in requests {
+        let (server, mut client) = support::new_one_server_one_client();
+        client.write_all(request.as_bytes()).unwrap();
+
+        let mut content = String::new();
+        client.read_to_string(&mut content).unwrap();
+        assert_eq!(
+            content.split(' ').nth(1),
+            Some("400"),
+            "{:?} got {:?}",
+            request,
+            content
+        );
+        assert!(server.try_recv().unwrap().is_none(), "{:?}", request);
+    }
+}

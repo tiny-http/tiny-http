@@ -3,7 +3,6 @@ use std::io::{self, Cursor, ErrorKind, Read, Write};
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::str::FromStr;
 
 use std::sync::mpsc::Sender;
 
@@ -106,6 +105,10 @@ pub enum RequestCreationError {
     /// The client sent an `Expect` header that was not recognized by tiny-http.
     ExpectationFailed,
 
+    /// The `Transfer-Encoding` and `Content-Length` headers don't determine where the body ends,
+    /// for example because the final transfer coding isn't `chunked` or both headers are present.
+    InvalidFraming,
+
     /// Error while reading data from the socket during the creation of the `Request`.
     CreationIoError(IoError),
 }
@@ -140,23 +143,10 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
-    // finding the transfer-encoding header
-    let transfer_encoding = headers
-        .iter()
-        .find(|h: &&Header| h.field.equiv("Transfer-Encoding"))
-        .map(|h| h.value.clone());
-
-    // finding the content-length header
-    let content_length = if transfer_encoding.is_some() {
-        // if transfer-encoding is specified, the Content-Length
-        // header must be ignored (RFC2616 #4.4)
-        None
-    } else {
-        headers
-            .iter()
-            .find(|h: &&Header| h.field.equiv("Content-Length"))
-            .and_then(|h| FromStr::from_str(h.value.as_str()).ok())
-    };
+    // Work out where the body ends. A proxy in front of us must agree with us on this, or a
+    // client can hide a second request inside the body of the first (CVE-2026-66752), so requests
+    // whose framing is ambiguous are rejected, as RFC 9112 section 6 requires.
+    let (has_transfer_encoding, content_length) = body_framing(&version, &headers)?;
 
     // true if the client sent a `Expect: 100-continue` header
     let expects_continue = {
@@ -215,9 +205,8 @@ where
             let (data_reader, _) = EqualReader::new(source_data, content_length); // TODO:
             Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
         }
-    } else if transfer_encoding.is_some() {
-        // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
-        // over the message (RFC2616 #3.6)
+    } else if has_transfer_encoding {
+        // `body_framing` checked that the final transfer coding is chunked
         Box::new(FusedReader::new(Decoder::new(source_data))) as Box<dyn Read + Send + 'static>
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
@@ -239,6 +228,59 @@ where
         must_send_continue: expects_continue,
         notify_when_responded: None,
     })
+}
+
+/// Reads the `Transfer-Encoding` and `Content-Length` headers of a request.
+///
+/// Returns whether the body is chunked, and its length if it has a `Content-Length`. Fails if the
+/// headers don't determine where the body ends without ambiguity.
+fn body_framing(
+    version: &HTTPVersion,
+    headers: &[Header],
+) -> Result<(bool, Option<usize>), RequestCreationError> {
+    let has_transfer_encoding = headers.iter().any(|h| h.field.equiv("Transfer-Encoding"));
+    // Several `Transfer-Encoding` lines together form one list of codings.
+    let chunked_is_last = headers
+        .iter()
+        .filter(|h| h.field.equiv("Transfer-Encoding"))
+        .flat_map(|h| h.value.as_str().split(','))
+        .map(str::trim)
+        .rfind(|coding| !coding.is_empty())
+        .map_or(false, |coding| coding.eq_ignore_ascii_case("chunked"));
+
+    let mut content_lengths = headers
+        .iter()
+        .filter(|h| h.field.equiv("Content-Length"))
+        .map(|h| h.value.as_str());
+    let content_length = match content_lengths.next() {
+        None => None,
+        Some(first) => {
+            // `Content-Length` is 1*DIGIT (RFC 9110 section 8.6). Repeating the same value is
+            // allowed, but different values, a list or a value that is out of range make the
+            // length of the body ambiguous.
+            let length = if first.bytes().all(|b| b.is_ascii_digit()) {
+                first.parse::<usize>().ok()
+            } else {
+                None
+            };
+            if length.is_none() || content_lengths.any(|other| other != first) {
+                return Err(RequestCreationError::InvalidFraming);
+            }
+            length
+        }
+    };
+
+    if has_transfer_encoding {
+        // RFC 9112 section 6.1: the length of the body can only be determined if chunked is the
+        // final coding. HTTP/1.0 has no transfer codings, so its framing is treated as faulty.
+        // Section 6.3 allows rejecting a request that has both `Transfer-Encoding` and
+        // `Content-Length`, which is safer than ignoring one of them.
+        if !chunked_is_last || *version < (1, 1) || content_length.is_some() {
+            return Err(RequestCreationError::InvalidFraming);
+        }
+    }
+
+    Ok((has_transfer_encoding, content_length))
 }
 
 impl Request {
@@ -505,7 +547,109 @@ impl<T> ReadWrite for T where T: Read + Write {}
 
 #[cfg(test)]
 mod tests {
-    use super::Request;
+    use super::{body_framing, Request, RequestCreationError};
+    use crate::common::{HTTPVersion, Header};
+
+    fn framing(version: (u8, u8), headers: &[&str]) -> Option<(bool, Option<usize>)> {
+        let headers: Vec<Header> = headers.iter().map(|h| h.parse().unwrap()).collect();
+        match body_framing(&HTTPVersion::from(version), &headers) {
+            Ok(framing) => Some(framing),
+            Err(RequestCreationError::InvalidFraming) => None,
+            Err(e) => panic!("unexpected error: {:?}", e),
+        }
+    }
+
+    // CVE-2026-66752: the value of Transfer-Encoding was ignored, so a request could be framed
+    // differently by tiny-http and by a proxy in front of it.
+    #[test]
+    fn transfer_encoding_must_end_with_chunked() {
+        assert_eq!(
+            framing((1, 1), &["Transfer-Encoding: chunked"]),
+            Some((true, None))
+        );
+        assert_eq!(
+            framing((1, 1), &["Transfer-Encoding: Chunked"]),
+            Some((true, None))
+        );
+        assert_eq!(
+            framing((1, 1), &["Transfer-Encoding: gzip, chunked"]),
+            Some((true, None))
+        );
+        assert_eq!(
+            framing(
+                (1, 1),
+                &["Transfer-Encoding: gzip", "Transfer-Encoding: chunked"]
+            ),
+            Some((true, None))
+        );
+
+        assert_eq!(framing((1, 1), &["Transfer-Encoding: identity"]), None);
+        assert_eq!(
+            framing((1, 1), &["Transfer-Encoding: chunked, identity"]),
+            None
+        );
+        assert_eq!(
+            framing((1, 1), &["Transfer-Encoding: chunked;foo=bar"]),
+            None
+        );
+        assert_eq!(
+            framing(
+                (1, 1),
+                &["Transfer-Encoding: chunked", "Transfer-Encoding: gzip"]
+            ),
+            None
+        );
+        assert_eq!(
+            framing((1, 1), &["Transfer-Encoding: chunked, ,"]),
+            Some((true, None))
+        );
+        assert_eq!(framing((1, 1), &["Transfer-Encoding: ,"]), None);
+        assert_eq!(framing((1, 1), &["Transfer-Encoding:"]), None);
+    }
+
+    #[test]
+    fn transfer_encoding_rejected_with_content_length_or_http_1_0() {
+        assert_eq!(
+            framing((1, 1), &["Transfer-Encoding: chunked", "Content-Length: 5"]),
+            None
+        );
+        assert_eq!(
+            framing((1, 1), &["Content-Length: 5", "Transfer-Encoding: chunked"]),
+            None
+        );
+        assert_eq!(framing((1, 0), &["Transfer-Encoding: chunked"]), None);
+    }
+
+    #[test]
+    fn content_length_must_be_unambiguous() {
+        assert_eq!(framing((1, 1), &[]), Some((false, None)));
+        assert_eq!(
+            framing((1, 1), &["Content-Length: 5"]),
+            Some((false, Some(5)))
+        );
+        assert_eq!(
+            framing((1, 0), &["Content-Length: 0"]),
+            Some((false, Some(0)))
+        );
+        assert_eq!(
+            framing((1, 1), &["Content-Length: 5", "Content-Length: 5"]),
+            Some((false, Some(5)))
+        );
+
+        assert_eq!(
+            framing((1, 1), &["Content-Length: 5", "Content-Length: 6"]),
+            None
+        );
+        assert_eq!(framing((1, 1), &["Content-Length: 5, 5"]), None);
+        assert_eq!(framing((1, 1), &["Content-Length: +5"]), None);
+        assert_eq!(framing((1, 1), &["Content-Length: -1"]), None);
+        assert_eq!(framing((1, 1), &["Content-Length: abc"]), None);
+        assert_eq!(framing((1, 1), &["Content-Length: "]), None);
+        assert_eq!(
+            framing((1, 1), &["Content-Length: 99999999999999999999999"]),
+            None
+        );
+    }
 
     #[test]
     fn must_be_send() {

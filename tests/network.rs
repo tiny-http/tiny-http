@@ -245,3 +245,29 @@ fn unread_body_with_huge_content_length_does_not_allocate_it() {
     client.read_to_string(&mut content).unwrap();
     assert!(content.starts_with("HTTP/1.1 413"));
 }
+
+#[test]
+fn bare_cr_or_lf_in_request_is_rejected() {
+    // CVE-2026-66753: a bare CR or LF inside a header value used to reach the application.
+    let requests = [
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: aaa\nbbb\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: aaa\rbbb\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: aaa\n\r\n\r\n",
+        "GET /a\nb HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ];
+
+    for request in requests {
+        let (server, mut client) = support::new_one_server_one_client();
+        client.write_all(request.as_bytes()).unwrap();
+
+        let mut content = String::new();
+        client.read_to_string(&mut content).unwrap();
+        assert!(
+            content.starts_with("HTTP/1.1 400"),
+            "{:?} got {:?}",
+            request,
+            content
+        );
+        assert!(server.try_recv().unwrap().is_none(), "{:?}", request);
+    }
+}

@@ -1,66 +1,71 @@
 on: [push, pull_request]
 name: CI
 jobs:
-  clippy_rustfmt:
-    name: Lint & Format
+  rustfmt:
+    name: Formatting
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        features:
-          - default
-          - ssl-openssl
-          - ssl-rustls
-          - ssl-native-tls
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
       - name: Install stable toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Clippy
-        uses: actions-rs/cargo@v1
-        with:
-          command: clippy
-          args: --features ${{ matrix.features }}
+          components: rustfmt
 
       - name: Format
-        uses: actions-rs/cargo@v1
-        with:
-          command: fmt
-          args: -- --check
+        run: cargo fmt -- --check
 
-  test:
-    name: Build & Test
+  build_test_lint:
+    name: Build, Test, and Lints
     runs-on: ubuntu-latest
     strategy:
       matrix:
         rust:
           - stable
           - nightly
-          - 1.57
         features:
           - default
           - ssl-openssl
           - ssl-rustls
           - ssl-native-tls
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
       - name: Install toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
-          override: true
+          components: clippy
 
       - name: Build
-        uses: actions-rs/cargo@v1
-        with:
-          command: build
-          args: --features ${{ matrix.features }}
+        run: cargo build --features ${{ matrix.features }}
 
       - name: Test
-        uses: actions-rs/cargo@v1
+        run: cargo test --features ${{ matrix.features }}
+
+      - name: Clippy
+        run: cargo clippy --features ${{ matrix.features }}
+
+  msrv_build:
+    name: Build & Test on MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@master
         with:
-          command: test
-          args: --features ${{ matrix.features }}
+          toolchain: "1.60"
+
+      # Resolve the newest dependency versions that still support the
+      # crate's `rust-version`. Cargo 1.60 can't do this itself.
+      - name: Generate MSRV-compatible lockfile
+        run: cargo +stable generate-lockfile
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+
+      - name: Build
+        run: cargo +1.60 build --locked
+
+      - name: Test
+        run: cargo +1.60 test --locked

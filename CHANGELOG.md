@@ -1,5 +1,54 @@
 # Changes
 
+## 0.12.1
+
+This release fixes several ways a single client could crash the server or stop it from accepting connections. Upgrading
+is recommended for all users.
+
+* [Don't allocate the declared `Content-Length` when dropping an unread request body](https://github.com/tiny-http/tiny-http/pull/294)
+
+  Dropping a request whose body hadn't been read allocated a buffer as large as the client's declared `Content-Length`,
+  so one request with a huge `Content-Length` could abort the process. The remaining body is now drained through a
+  fixed-size buffer. Thanks @dayton-capra!
+
+* [Run the TLS handshake outside the accept thread](https://github.com/tiny-http/tiny-http/pull/297)
+
+  A client that opened a connection and never sent its TLS handshake stopped an HTTPS server from accepting any other
+  connection. The handshake now runs in the task that serves the connection, with a 30 second timeout. Thanks
+  @benoit-nexthop!
+
+* [Update `rustls` to 0.23](https://github.com/tiny-http/tiny-http/pull/271)
+
+  Fixes [RUSTSEC-2024-0336](https://rustsec.org/advisories/RUSTSEC-2024-0336) for users of `ssl-rustls`. tiny-http keeps
+  using the `ring` crypto backend. `ssl-rustls` now requires Rust 1.71 or newer. Thanks @jayvdb!
+
+* [Fix queued connections never being served during bursts of persistent connections](https://github.com/tiny-http/tiny-http/pull/291)
+
+  The task pool could count an idle worker twice, leaving connections queued until another connection closed. Thanks
+  @bokuweb!
+
+* [Keep accepting connections after `ECONNABORTED`](https://github.com/tiny-http/tiny-http/pull/284)
+
+  An `ECONNABORTED` error from `accept()` used to stop the server from accepting new connections. Thanks @asomers!
+
+* [Don't panic when the client has already disconnected](https://github.com/tiny-http/tiny-http/pull/285) (thanks
+  @nickwood) and [don't panic in `Drop` implementations](https://github.com/tiny-http/tiny-http/pull/275) (thanks
+  @CosmicHorrorDev).
+
+* [Add the `ssl-native-tls` feature](https://github.com/tiny-http/tiny-http/pull/241) to use
+  [`native-tls`](https://crates.io/crates/native-tls) as the TLS backend. Thanks @zvolin!
+
+* [Make the `log` dependency optional](https://github.com/tiny-http/tiny-http/pull/230)
+
+  Logging is now behind the `log` feature, which is enabled by default. If you build with `default-features = false`,
+  add `features = ["log"]` to keep logging. Thanks @chloekek!
+
+* [`Response` is now `#[must_use]`](https://github.com/tiny-http/tiny-http/pull/259), so building a response and
+  forgetting to send it produces a compiler warning. Thanks @JarredAllen!
+
+* The minimum supported Rust version is now 1.60, and CI is working again
+  ([#274](https://github.com/tiny-http/tiny-http/pull/274), thanks @CosmicHorrorDev).
+
 ## 0.12.0
 * Bumped the minimum compiler version tested by CI to 1.56 - this is necessary due to an increasing number of dependencies
   introducing Cargo manifest features only supported on newer versions of Rust.

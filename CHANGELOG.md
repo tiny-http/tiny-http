@@ -1,5 +1,29 @@
 # Changes
 
+## 0.12.2
+
+This release fixes two security vulnerabilities, both reported by theopaid. All earlier versions are affected, including
+0.12.1. Upgrading is strongly recommended.
+
+* [Reject CR and LF in header names and values](https://github.com/tiny-http/tiny-http/pull/299)
+  ([CVE-2026-66753](https://github.com/tiny-http/tiny-http/issues/288))
+
+  `Header::from_bytes` accepted CR and LF in header values and names, and responses wrote them unchanged, so an
+  application that put request data into a response header let a client inject headers or split the response.
+  `Header::from_bytes` and `Header::from_str` now reject names that aren't valid header names and values that contain
+  a control character other than horizontal tab. Responses also check their headers before sending: a response with an
+  invalid header is replaced by an empty `500 Internal Server Error`, and `Request::respond` returns an `InvalidInput`
+  error. A bare CR or LF in a request line or header line now gets a `400 Bad Request`.
+
+* [Reject requests with ambiguous body framing](https://github.com/tiny-http/tiny-http/pull/300)
+  ([CVE-2026-66752](https://github.com/tiny-http/tiny-http/issues/287))
+
+  Any request with a `Transfer-Encoding` header was decoded as chunked, whatever its value, and its `Content-Length`
+  ignored. Behind a proxy that used the `Content-Length` instead, a client could smuggle a second request past the
+  proxy. These requests now get a `400 Bad Request` and the connection is closed: a `Transfer-Encoding` whose final
+  coding isn't `chunked`, `Transfer-Encoding` together with `Content-Length`, `Transfer-Encoding` in an HTTP/1.0
+  request, an invalid `Content-Length`, and several `Content-Length` headers with different values.
+
 ## 0.12.1
 
 This release fixes several ways a single client could crash the server or stop it from accepting connections. Upgrading

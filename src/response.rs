@@ -71,6 +71,21 @@ impl FromStr for TransferEncoding {
     }
 }
 
+/// Writes an empty `500 Internal Server Error` in place of a response that has an invalid header,
+/// so that the client still gets exactly one response, then returns an `InvalidInput` error.
+fn write_invalid_header_response<W>(writer: W, http_version: &HTTPVersion) -> IoResult<()>
+where
+    W: Write,
+{
+    let headers = [Header::from_bytes(&b"Content-Length"[..], &b"0"[..]).unwrap()];
+    write_message_header(writer, http_version, &StatusCode(500), &headers)?;
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "response header has an invalid name or contains a control character",
+    ))
+}
+
 /// Builds a Date: header with the current date.
 fn build_date_header() -> Header {
     let d = HttpDate::from(SystemTime::now());
@@ -364,15 +379,23 @@ where
 
         // handling upgrade
         if let Some(upgrade) = upgrade {
-            self.headers.insert(
-                0,
-                Header::from_bytes(&b"Upgrade"[..], upgrade.as_bytes()).unwrap(),
-            );
+            let upgrade = match Header::from_bytes(&b"Upgrade"[..], upgrade.as_bytes()) {
+                Ok(header) => header,
+                Err(()) => return write_invalid_header_response(writer, &http_version),
+            };
+            self.headers.insert(0, upgrade);
             self.headers.insert(
                 0,
                 Header::from_bytes(&b"Connection"[..], &b"upgrade"[..]).unwrap(),
             );
             transfer_encoding = None;
+        }
+
+        // A header with CR or LF in it would end the header early and let the rest of its value
+        // inject headers or split the response (CVE-2026-66753). `Header`'s fields are public, so
+        // a header that `Header::from_bytes` rejects can still get here.
+        if !self.headers.iter().all(Header::is_valid) {
+            return write_invalid_header_response(writer, &http_version);
         }
 
         // if the transfer encoding is identity, the content length must be known ; therefore if
@@ -571,5 +594,68 @@ impl Clone for Response<io::Empty> {
             data_length: self.data_length,
             chunked_threshold: self.chunked_threshold,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Response;
+    use crate::common::{HTTPVersion, Header};
+    use ascii::AsciiString;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn header_with_crlf_is_not_written() {
+        // Built directly, bypassing the checks in `Header::from_bytes`.
+        let header = Header {
+            field: "X-Echo".parse().unwrap(),
+            value: AsciiString::from_ascii("a\r\nX-Injected: yes").unwrap(),
+        };
+
+        let mut out = Vec::new();
+        let err = Response::from_string("body")
+            .with_header(header)
+            .raw_print(&mut out, HTTPVersion(1, 1), &[], false, None)
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 500 "), "{}", out);
+        assert!(out.ends_with("\r\n\r\n"), "{}", out);
+        assert!(!out.contains("X-Injected"), "{}", out);
+        assert!(!out.contains("body"), "{}", out);
+    }
+
+    #[test]
+    fn upgrade_protocol_with_crlf_is_not_written() {
+        let mut out = Vec::new();
+        let err = Response::empty(101)
+            .raw_print(
+                &mut out,
+                HTTPVersion(1, 1),
+                &[],
+                false,
+                Some("websocket\r\nX-Injected: yes"),
+            )
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 500 "), "{}", out);
+        assert!(!out.contains("X-Injected"), "{}", out);
+    }
+
+    #[test]
+    fn valid_headers_are_written() {
+        let mut out = Vec::new();
+        Response::from_string("body")
+            .with_header(Header::from_bytes(&b"X-Echo"[..], &b"a\tb"[..]).unwrap())
+            .raw_print(&mut out, HTTPVersion(1, 1), &[], false, None)
+            .unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 "), "{}", out);
+        assert!(out.contains("\r\nX-Echo: a\tb\r\n"), "{}", out);
+        assert!(out.ends_with("\r\n\r\nbody"), "{}", out);
     }
 }

@@ -157,10 +157,15 @@ pub struct Header {
 impl Header {
     /// Builds a `Header` from two `Vec<u8>`s or two `&[u8]`s.
     ///
+    /// Returns an error if the name is not a valid header field name (an RFC 9110 token), or if
+    /// the value contains a control character other than horizontal tab, such as CR or LF.
+    ///
     /// Example:
     ///
     /// ```
     /// let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain"[..]).unwrap();
+    ///
+    /// assert!(tiny_http::Header::from_bytes(&b"X-Echo"[..], &b"a\r\nX-Injected: yes"[..]).is_err());
     /// ```
     #[allow(clippy::result_unit_err)]
     pub fn from_bytes<B1, B2>(header: B1, value: B2) -> Result<Header, ()>
@@ -168,6 +173,10 @@ impl Header {
         B1: Into<Vec<u8>> + AsRef<[u8]>,
         B2: Into<Vec<u8>> + AsRef<[u8]>,
     {
+        if !is_valid_field_name(header.as_ref()) || !is_valid_field_value(value.as_ref()) {
+            return Err(());
+        }
+
         let header = HeaderField::from_bytes(header).or(Err(()))?;
         let value = AsciiString::from_ascii(value).or(Err(()))?;
 
@@ -176,6 +185,34 @@ impl Header {
             value,
         })
     }
+
+    /// Returns true if this header can be written to a message as is: its name is a token and
+    /// its value has no control characters other than horizontal tab.
+    ///
+    /// The fields of `Header` are public, so a header can be built without going through
+    /// `from_bytes` or `from_str`. Responses check every header with this before writing it.
+    pub(crate) fn is_valid(&self) -> bool {
+        is_valid_field_name(self.field.as_str().as_bytes())
+            && is_valid_field_value(self.value.as_bytes())
+    }
+}
+
+/// Returns true if `name` is a valid header field name: a non-empty RFC 9110 token.
+fn is_valid_field_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Returns true if `value` is a valid header field value: visible ASCII, spaces and horizontal
+/// tabs only. Rejecting CR and LF prevents header injection and response splitting. This is the
+/// same rule as the `http` crate's `HeaderValue`, except that non-ASCII bytes are rejected
+/// elsewhere.
+fn is_valid_field_value(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| b == b'\t' || (b' '..=b'~').contains(&b))
 }
 
 impl FromStr for Header {
@@ -187,7 +224,9 @@ impl FromStr for Header {
         let field = elems.next().and_then(|f| f.parse().ok()).ok_or(())?;
         let value = elems
             .next()
-            .and_then(|v| AsciiString::from_ascii(v.trim()).ok())
+            .map(str::trim)
+            .filter(|v| is_valid_field_value(v.as_bytes()))
+            .and_then(|v| AsciiString::from_ascii(v).ok())
             .ok_or(())?;
 
         Ok(Header { field, value })
@@ -227,10 +266,10 @@ impl FromStr for HeaderField {
     type Err = ();
 
     fn from_str(s: &str) -> Result<HeaderField, ()> {
-        if s.contains(char::is_whitespace) {
-            Err(())
-        } else {
+        if is_valid_field_name(s.as_bytes()) {
             AsciiString::from_ascii(s).map(HeaderField).map_err(|_| ())
+        } else {
+            Err(())
         }
     }
 }
@@ -436,5 +475,56 @@ mod test {
         assert!("Transfer-Encoding: chunked".parse::<Header>().is_ok());
         assert!("Transfer-Encoding: chunked ".parse::<Header>().is_ok());
         assert!("Transfer-Encoding:   chunked ".parse::<Header>().is_ok());
+    }
+
+    // CVE-2026-66753: CR and LF in header values allowed header injection and response
+    // splitting.
+    #[test]
+    fn from_bytes_rejects_control_characters_in_values() {
+        for value in [
+            &b"a\r\nX-Injected: yes"[..],
+            b"a\rb",
+            b"a\nb",
+            b"a\0b",
+            b"a\x7fb",
+        ] {
+            assert!(
+                Header::from_bytes(&b"X-Echo"[..], value).is_err(),
+                "{:?}",
+                value
+            );
+        }
+
+        let header = Header::from_bytes(&b"X-Echo"[..], &b"a\tb c"[..]).unwrap();
+        assert_eq!(header.value.as_str(), "a\tb c");
+        assert!(Header::from_bytes(&b"X-Empty"[..], &b""[..]).is_ok());
+    }
+
+    #[test]
+    fn from_bytes_rejects_invalid_field_names() {
+        for name in [
+            &b""[..],
+            b"X Echo",
+            b"X-Echo:",
+            b"X-Echo\r\nX-Injected",
+            b"X-Echo\n",
+            b"(X-Echo)",
+        ] {
+            assert!(Header::from_bytes(name, &b"v"[..]).is_err(), "{:?}", name);
+        }
+
+        assert!(Header::from_bytes(&b"X-Custom_Header.1!"[..], &b"v"[..]).is_ok());
+    }
+
+    #[test]
+    fn from_str_rejects_control_characters() {
+        assert!("X-Test: aaa\nbbb".parse::<Header>().is_err());
+        assert!("X-Test: aaa\rbbb".parse::<Header>().is_err());
+        assert!("X-Test: aaa\0bbb".parse::<Header>().is_err());
+        assert!(": value".parse::<Header>().is_err());
+        assert!("X-Test\r: value".parse::<Header>().is_err());
+
+        let header: Header = "X-Test: a\tb".parse().unwrap();
+        assert_eq!(header.value.as_str(), "a\tb");
     }
 }

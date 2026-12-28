@@ -49,13 +49,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install MSRV toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.60"
 
+      # Resolve the newest dependency versions that still support the
+      # crate's `rust-version`. Cargo 1.60 can't do this itself.
+      - name: Generate MSRV-compatible lockfile
+        run: cargo +stable generate-lockfile
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+
       - name: Build
-        run: cargo build
+        run: cargo +1.60 build --locked
 
       - name: Test
-        run: cargo test
+        run: cargo +1.60 test --locked

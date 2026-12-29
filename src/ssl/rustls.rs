@@ -1,7 +1,9 @@
 use crate::connection::Connection;
 use crate::util::refined_tcp_stream::Stream as RefinedStream;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer};
 use std::error::Error;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
@@ -69,31 +71,14 @@ impl RustlsContext {
         certificates: Vec<u8>,
         private_key: Zeroizing<Vec<u8>>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let mut cursor = Cursor::new(certificates);
-        let certificate_chain = rustls_pemfile::certs(&mut cursor)
-            .into_iter()
-            .collect::<Result<Vec<rustls_pki_types::CertificateDer<'_>>, std::io::Error>>()?;
+        let certificate_chain =
+            CertificateDer::pem_slice_iter(&certificates).collect::<Result<Vec<_>, _>>()?;
 
         if certificate_chain.is_empty() {
             return Err("Couldn't extract certificate chain from config.".into());
         }
 
-        let private_key: rustls_pki_types::PrivateKeyDer<'_> = {
-            let pkcs8_keys = rustls_pemfile::pkcs8_private_keys(
-                &mut private_key.clone().as_slice(),
-            )
-            .into_iter()
-            .collect::<Result<Vec<rustls_pki_types::PrivatePkcs8KeyDer<'_>>, std::io::Error>>()?;
-
-            if let Some(pkcs8_key) = pkcs8_keys.first() {
-                pkcs8_key.clone_key().into()
-            } else {
-                let rsa_keys = rustls_pemfile::rsa_private_keys(&mut private_key.as_slice()).into_iter()
-                    .collect::<Result<Vec<rustls_pki_types::PrivatePkcs1KeyDer<'_>>, std::io::Error>>()?;
-
-                rsa_keys[0].clone_key().into()
-            }
-        };
+        let private_key = parse_private_key(&private_key)?;
 
         let tls_conf = rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -113,8 +98,62 @@ impl RustlsContext {
     }
 }
 
+/// Returns the first PKCS#8 key in `pem`, or the first PKCS#1 key if there is no PKCS#8 key.
+///
+/// Every PEM section is read, so a malformed one is an error even after a usable key.
+fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, Box<dyn Error + Send + Sync>> {
+    let pkcs8_keys = PrivatePkcs8KeyDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+    if let Some(key) = pkcs8_keys.into_iter().next() {
+        return Ok(key.into());
+    }
+
+    let rsa_keys = PrivatePkcs1KeyDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+    Ok(rsa_keys[0].clone_key().into())
+}
+
 impl From<RustlsStream> for RefinedStream {
     fn from(stream: RustlsStream) -> Self {
         Self::Https(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_private_key;
+    use rustls_pki_types::PrivateKeyDer;
+
+    // The bodies are placeholders: only the PEM encoding is parsed here, not the keys.
+    const PKCS8: &str = "-----BEGIN PRIVATE KEY-----\nAQ==\n-----END PRIVATE KEY-----\n";
+    const PKCS8_OTHER: &str = "-----BEGIN PRIVATE KEY-----\nAg==\n-----END PRIVATE KEY-----\n";
+    const PKCS1: &str = "-----BEGIN RSA PRIVATE KEY-----\nAw==\n-----END RSA PRIVATE KEY-----\n";
+
+    fn parse(pem: &str) -> Option<PrivateKeyDer<'static>> {
+        parse_private_key(pem.as_bytes()).ok()
+    }
+
+    #[test]
+    fn first_pkcs8_key_is_preferred() {
+        let pem = [PKCS1, PKCS8, PKCS8_OTHER].concat();
+        assert!(
+            matches!(parse(&pem), Some(PrivateKeyDer::Pkcs8(key)) if key.secret_pkcs8_der() == [1])
+        );
+    }
+
+    #[test]
+    fn pkcs1_key_is_used_without_a_pkcs8_key() {
+        assert!(
+            matches!(parse(PKCS1), Some(PrivateKeyDer::Pkcs1(key)) if key.secret_pkcs1_der() == [3])
+        );
+    }
+
+    #[test]
+    fn final_newline_is_optional() {
+        assert!(parse(PKCS8.trim_end()).is_some());
+    }
+
+    #[test]
+    fn malformed_section_after_the_key_is_an_error() {
+        let pem = [PKCS8, "-----BEGIN PRIVATE KEY-----\nAg==\n"].concat();
+        assert!(parse(&pem).is_none());
     }
 }

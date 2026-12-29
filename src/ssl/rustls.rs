@@ -1,7 +1,9 @@
 use crate::connection::Connection;
 use crate::util::refined_tcp_stream::Stream as RefinedStream;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
@@ -98,7 +100,7 @@ impl RustlsContext {
     }
 }
 
-/// Returns the first PKCS#8 key in `pem`, or the first PKCS#1 key if there is no PKCS#8 key.
+/// Returns the first private key in `pem`, preferring PKCS#8, then PKCS#1, then SEC1.
 ///
 /// Every PEM section is read, so a malformed one is an error even after a usable key.
 fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, Box<dyn Error + Send + Sync>> {
@@ -108,7 +110,16 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, Box<dyn Error
     }
 
     let rsa_keys = PrivatePkcs1KeyDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
-    Ok(rsa_keys[0].clone_key().into())
+    if let Some(key) = rsa_keys.into_iter().next() {
+        return Ok(key.into());
+    }
+
+    let ec_keys = PrivateSec1KeyDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+    if let Some(key) = ec_keys.into_iter().next() {
+        return Ok(key.into());
+    }
+
+    Err("Couldn't extract private key from config.".into())
 }
 
 impl From<RustlsStream> for RefinedStream {
@@ -126,6 +137,7 @@ mod tests {
     const PKCS8: &str = "-----BEGIN PRIVATE KEY-----\nAQ==\n-----END PRIVATE KEY-----\n";
     const PKCS8_OTHER: &str = "-----BEGIN PRIVATE KEY-----\nAg==\n-----END PRIVATE KEY-----\n";
     const PKCS1: &str = "-----BEGIN RSA PRIVATE KEY-----\nAw==\n-----END RSA PRIVATE KEY-----\n";
+    const SEC1: &str = "-----BEGIN EC PRIVATE KEY-----\nBA==\n-----END EC PRIVATE KEY-----\n";
 
     fn parse(pem: &str) -> Option<PrivateKeyDer<'static>> {
         parse_private_key(pem.as_bytes()).ok()
@@ -144,6 +156,27 @@ mod tests {
         assert!(
             matches!(parse(PKCS1), Some(PrivateKeyDer::Pkcs1(key)) if key.secret_pkcs1_der() == [3])
         );
+    }
+
+    #[test]
+    fn sec1_key_is_used_without_another_key() {
+        assert!(
+            matches!(parse(SEC1), Some(PrivateKeyDer::Sec1(key)) if key.secret_sec1_der() == [4])
+        );
+        assert!(matches!(
+            parse(&[SEC1, PKCS1].concat()),
+            Some(PrivateKeyDer::Pkcs1(_))
+        ));
+    }
+
+    #[test]
+    fn missing_private_key_is_an_error() {
+        let encrypted =
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAQ==\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        let certificate = include_str!("../../examples/ssl-cert.pem");
+        for pem in ["", encrypted, certificate] {
+            assert!(parse(pem).is_none());
+        }
     }
 
     #[test]

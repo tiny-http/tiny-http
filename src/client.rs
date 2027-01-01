@@ -165,6 +165,7 @@ impl ClientConnection {
             remote_addr,
             data_source,
             writer,
+            self.source.close_flag(),
         )
         .map_err(|e| {
             use crate::request;

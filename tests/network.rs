@@ -322,7 +322,10 @@ fn unread_part_of_chunked_body_is_not_parsed_as_a_request() {
         )
         .unwrap();
 
-        let mut request = server.recv().unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("no request");
         assert_eq!(request.url(), "/upload");
         // an application that accepts at most `limit` bytes of body
         let mut start = Vec::new();
@@ -370,7 +373,10 @@ fn connection_is_closed_when_chunked_body_fails_to_decode() {
         )
         .unwrap();
 
-        let mut request = server.recv().unwrap();
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("no request");
         assert_eq!(request.url(), "/upload");
         if read_body {
             let mut body = Vec::new();
@@ -396,23 +402,26 @@ fn long_unread_chunked_body_is_not_parsed_as_a_request() {
     // would otherwise resume in the middle of the body.
     let (server, client) = support::new_one_server_one_client();
 
-    let mut writer = client.try_clone().unwrap();
-    thread::spawn(move || {
-        let request = "GET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        for filler in [64 * 1024, 256 * 1024, 1024 * 1024] {
-            let body = "A".repeat(filler) + request;
-            // the server stops reading at some point
-            let _ = write!(writer, "{:x}\r\n{}\r\n", body.len(), body);
-        }
-        let _ = write!(writer, "0\r\n\r\n");
-    });
     write!(
         &client,
         "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
     )
     .unwrap();
+    // the body is written from another thread: the server stops reading it at some point
+    let mut writer = client.try_clone().unwrap();
+    thread::spawn(move || {
+        let request = "GET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for filler in [64 * 1024, 256 * 1024, 1024 * 1024] {
+            let body = "A".repeat(filler) + request;
+            let _ = write!(writer, "{:x}\r\n{}\r\n", body.len(), body);
+        }
+        let _ = write!(writer, "0\r\n\r\n");
+    });
 
-    let request = server.recv().unwrap();
+    let request = server
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("no request");
     assert_eq!(request.url(), "/upload");
     request.respond(tiny_http::Response::empty(204)).unwrap();
 
@@ -438,7 +447,10 @@ fn unread_chunked_body_after_expect_continue_closes_connection() {
     )
     .unwrap();
 
-    let request = server.recv().unwrap();
+    let request = server
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("no request");
     request.respond(tiny_http::Response::empty(413)).unwrap();
 
     let mut content = String::new();

@@ -229,7 +229,8 @@ fn unread_body_with_huge_content_length_does_not_allocate_it() {
 
     write!(
         client,
-        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9223372036854775807\r\n\r\n"
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        isize::MAX
     )
     .unwrap();
     // No body follows. Closing the write half lets the server's drain reach end of stream.
@@ -300,4 +301,160 @@ fn ambiguous_body_framing_is_rejected() {
         );
         assert!(server.try_recv().unwrap().is_none(), "{:?}", request);
     }
+}
+
+#[test]
+fn unread_part_of_chunked_body_is_not_parsed_as_a_request() {
+    // The part of a chunked body that the application doesn't read used to be parsed as the next
+    // request. A proxy in front sees a single request, so a client could hide a second one in the
+    // body and get it past the proxy's rules.
+    for limit in [0, 1024] {
+        let (server, mut client) = support::new_one_server_one_client();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let body = "A".repeat(1024) + "GET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        write!(
+            client,
+            "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        )
+        .unwrap();
+
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("no request");
+        assert_eq!(request.url(), "/upload");
+        // an application that accepts at most `limit` bytes of body
+        let mut start = Vec::new();
+        request
+            .as_reader()
+            .take(limit)
+            .read_to_end(&mut start)
+            .unwrap();
+        request.respond(tiny_http::Response::empty(204)).unwrap();
+
+        // the rest of the body is skipped, and the connection stays usable
+        write!(
+            client,
+            "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("no second request");
+        assert_eq!(request.url(), "/next", "limit {}", limit);
+        request.respond(tiny_http::Response::empty(204)).unwrap();
+
+        let mut content = String::new();
+        client.read_to_string(&mut content).unwrap();
+        assert_eq!(content.matches("HTTP/1.1 204").count(), 2, "{:?}", content);
+    }
+}
+
+#[test]
+fn connection_is_closed_when_chunked_body_fails_to_decode() {
+    // tiny-http doesn't read trailer fields (#18): the decoder fails on the first byte of one.
+    // The connection then continued from the second byte, so the rest of the line reached the
+    // application as a request, whether or not it had read the body.
+    for read_body in [true, false] {
+        let (server, mut client) = support::new_one_server_one_client();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        write!(
+            client,
+            "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTrailer: A\r\n\r\n\
+             5\r\nhello\r\n0\r\nA: /smuggled HTTP/1.1\r\n\r\n"
+        )
+        .unwrap();
+
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("no request");
+        assert_eq!(request.url(), "/upload");
+        if read_body {
+            let mut body = Vec::new();
+            assert!(request.as_reader().read_to_end(&mut body).is_err());
+        }
+        request.respond(tiny_http::Response::empty(204)).unwrap();
+
+        // the server closes the connection after the response
+        let mut content = String::new();
+        client.read_to_string(&mut content).unwrap();
+        assert!(content.starts_with("HTTP/1.1 204"), "{:?}", content);
+        assert!(
+            server.try_recv().unwrap().is_none(),
+            "read_body {}",
+            read_body
+        );
+    }
+}
+
+#[test]
+fn long_unread_chunked_body_is_not_parsed_as_a_request() {
+    // Only so much of an unread body is skipped. Past that, the connection is closed: parsing
+    // would otherwise resume in the middle of the body.
+    let (server, client) = support::new_one_server_one_client();
+
+    write!(
+        &client,
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    .unwrap();
+    // the body is written from another thread: the server stops reading it at some point
+    let mut writer = client.try_clone().unwrap();
+    thread::spawn(move || {
+        let request = "GET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for filler in [64 * 1024, 256 * 1024, 1024 * 1024] {
+            let body = "A".repeat(filler) + request;
+            let _ = write!(writer, "{:x}\r\n{}\r\n", body.len(), body);
+        }
+        let _ = write!(writer, "0\r\n\r\n");
+    });
+
+    let request = server
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("no request");
+    assert_eq!(request.url(), "/upload");
+    request.respond(tiny_http::Response::empty(204)).unwrap();
+
+    assert!(server
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn unread_chunked_body_after_expect_continue_closes_connection() {
+    // A client that sent `Expect: 100-continue` doesn't send the body until it gets the
+    // `100 Continue`. If the application answers without reading the body, the connection is
+    // closed instead of waiting for a body that may never come.
+    let (server, mut client) = support::new_one_server_one_client();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    write!(
+        client,
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+    )
+    .unwrap();
+
+    let request = server
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("no request");
+    request.respond(tiny_http::Response::empty(413)).unwrap();
+
+    let mut content = String::new();
+    client.read_to_string(&mut content).unwrap();
+    assert!(content.starts_with("HTTP/1.1 413"), "{:?}", content);
 }

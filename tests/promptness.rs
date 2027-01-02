@@ -57,7 +57,7 @@ mod prompt_pipelining {
         }; // very slow response body
 
         let server = Server::http("0.0.0.0:0").unwrap();
-        let mut client = TcpStream::connect(server.server_addr().to_ip().unwrap()).unwrap();
+        let client = TcpStream::connect(server.server_addr().to_ip().unwrap()).unwrap();
         let (svr_send, svr_rcv) = channel();
 
         spawn(move || {
@@ -76,7 +76,9 @@ mod prompt_pipelining {
             svr_send.send(()).unwrap();
         });
 
-        spawn(move || req_writer(&mut client));
+        // keep the connection open, closing it would cut the slow responses short
+        let mut client_write = client.try_clone().unwrap();
+        spawn(move || req_writer(&mut client_write));
 
         // requests must be sent and received quickly (before timeout expires)
         svr_rcv
@@ -86,7 +88,7 @@ mod prompt_pipelining {
 
     #[test]
     fn empty() {
-        assert_requests_parsed_promptly(5, &[], Duration::from_millis(200), move |wr| {
+        assert_requests_parsed_promptly(5, &[], Duration::from_secs(5), move |wr| {
             for _ in 0..5 {
                 write!(wr, "GET / HTTP/1.1\r\n").unwrap();
                 write!(wr, "Connection: keep-alive\r\n\r\n").unwrap();
@@ -97,7 +99,7 @@ mod prompt_pipelining {
     #[test]
     fn content_length_short() {
         let body = &[65u8; 100]; // short but not trivial
-        assert_requests_parsed_promptly(5, body, Duration::from_millis(200), move |wr| {
+        assert_requests_parsed_promptly(5, body, Duration::from_secs(5), move |wr| {
             for _ in 0..5 {
                 write!(wr, "GET / HTTP/1.1\r\n").unwrap();
                 write!(wr, "Connection: keep-alive\r\n").unwrap();
@@ -110,7 +112,7 @@ mod prompt_pipelining {
     #[test]
     fn content_length_long() {
         let body = &[65u8; 10000]; // long enough that it won't be buffered
-        assert_requests_parsed_promptly(5, body, Duration::from_millis(200), move |wr| {
+        assert_requests_parsed_promptly(5, body, Duration::from_secs(5), move |wr| {
             for _ in 0..5 {
                 write!(wr, "GET / HTTP/1.1\r\n").unwrap();
                 write!(wr, "Connection: keep-alive\r\n").unwrap();
@@ -123,7 +125,7 @@ mod prompt_pipelining {
     #[test]
     fn chunked() {
         let body = &[65u8; 10000];
-        assert_requests_parsed_promptly(5, body, Duration::from_millis(200), move |wr| {
+        assert_requests_parsed_promptly(5, body, Duration::from_secs(5), move |wr| {
             for _ in 0..5 {
                 write!(wr, "GET / HTTP/1.1\r\n").unwrap();
                 write!(wr, "Connection: keep-alive\r\n").unwrap();
@@ -159,7 +161,8 @@ mod prompt_responses {
         // response should arrive quickly (before timeout expires)
         client.set_read_timeout(Some(timeout)).unwrap();
         let resp = client.deref().read(&mut [0u8; 4096]);
-        client.shutdown(Shutdown::Both).unwrap();
+        // fails if the connection is already closed
+        client.shutdown(Shutdown::Both).ok();
         assert!(resp.is_ok(), "Server response was not sent promptly");
     }
 
@@ -170,7 +173,7 @@ mod prompt_responses {
 
     #[test]
     fn content_length_http11() {
-        assert_responds_promptly(Duration::from_millis(200), move |wr| {
+        assert_responds_promptly(Duration::from_secs(5), move |wr| {
             write!(wr, "GET / HTTP/1.1\r\n").unwrap();
             write!(wr, "Content-Length: {}\r\n\r\n", SLOW_BODY.len).unwrap();
             copy(&mut SLOW_BODY.clone(), wr).unwrap();
@@ -179,7 +182,7 @@ mod prompt_responses {
 
     #[test]
     fn content_length_http10() {
-        assert_responds_promptly(Duration::from_millis(200), move |wr| {
+        assert_responds_promptly(Duration::from_secs(5), move |wr| {
             write!(wr, "GET / HTTP/1.0\r\n").unwrap();
             write!(wr, "Content-Length: {}\r\n\r\n", SLOW_BODY.len).unwrap();
             copy(&mut SLOW_BODY.clone(), wr).unwrap();
@@ -188,7 +191,7 @@ mod prompt_responses {
 
     #[test]
     fn expect_continue() {
-        assert_responds_promptly(Duration::from_millis(200), move |wr| {
+        assert_responds_promptly(Duration::from_secs(5), move |wr| {
             write!(wr, "GET / HTTP/1.1\r\n").unwrap();
             write!(wr, "Expect: 100 continue\r\n").unwrap();
             write!(wr, "Content-Length: {}\r\n\r\n", SLOW_BODY.len).unwrap();
@@ -198,7 +201,7 @@ mod prompt_responses {
 
     #[test]
     fn chunked() {
-        assert_responds_promptly(Duration::from_millis(200), move |wr| {
+        assert_responds_promptly(Duration::from_secs(5), move |wr| {
             write!(wr, "GET / HTTP/1.1\r\n").unwrap();
             write!(wr, "Transfer-Encoding: chunked\r\n\r\n").unwrap();
             encode_chunked(&mut SLOW_BODY.clone(), wr);

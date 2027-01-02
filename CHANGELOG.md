@@ -1,5 +1,20 @@
 # Changes
 
+## 0.12.3
+
+This release fixes a security vulnerability reported by Tjep Meindersma (Multivis.AI B.V.). All earlier versions are
+affected, including 0.12.2. Upgrading is strongly recommended.
+
+* [Don't parse an unread chunked body as the next request](https://github.com/tiny-http/tiny-http/pull/312)
+
+  When an application didn't read a chunked request body to its end, the rest of the body was parsed as the next
+  request on the connection. A proxy in front sees a single request, so a client could hide a second one in the body
+  and get it past the proxy's rules. A trailer section after the last chunk did the same even when the whole body was
+  read. Now an error while decoding a chunked body closes the connection after the response. When a request is
+  dropped, up to 256 KiB of its unread chunked body is read and discarded so that the connection can be reused, and a
+  longer body closes the connection. A chunked body that was never read after `Expect: 100-continue` also closes the
+  connection.
+
 ## 0.12.2
 
 This release fixes two security vulnerabilities, both reported by theopaid. All earlier versions are affected, including

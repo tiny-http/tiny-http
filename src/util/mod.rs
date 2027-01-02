@@ -34,9 +34,13 @@ pub fn parse_header_value(input: &str) -> Vec<(&str, f32)> {
 
             for p in params {
                 if p.trim_start().starts_with("q=") {
-                    if let Ok(val) = f32::from_str(p.trim_start()[2..].trim()) {
-                        value = val;
-                        break;
+                    match f32::from_str(p.trim_start()[2..].trim()) {
+                        // NaN is not a weight, and sorting by it panics.
+                        Ok(val) if !val.is_nan() => {
+                            value = val;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -60,5 +64,13 @@ mod test {
         assert_eq!(result[1].1, 1.5);
         assert_eq!(result[2].0, "image/png");
         assert_eq!(result[2].1, 2.0);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn test_parse_header_nan_weight() {
+        let result = super::parse_header_value("gzip;q=NaN");
+
+        assert_eq!(result, vec![("gzip", 1.0)]);
     }
 }

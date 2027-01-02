@@ -17,6 +17,9 @@ ssl = ["ssl-openssl"]
 ssl-openssl = ["openssl", "zeroize"]
 ssl-rustls = ["rustls", "rustls-pki-types", "zeroize"]
 ssl-native-tls = ["native-tls", "zeroize"]
+# Kept so that crates enabling it still build: it was the feature of the optional `rustls-pemfile`
+# dependency, which has been replaced. It does nothing.
+rustls-pemfile = []
 
 [dependencies]
 ascii = "1.0"

@@ -1,6 +1,7 @@
 use std::io::Result as IoResult;
-use std::io::{Read, Write};
+use std::io::{Error as IoError, ErrorKind, Read, Write};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ where
     R: Read + Send,
 {
     inner: SequentialReaderBuilderInner<R>,
+    closed: Arc<AtomicBool>,
 }
 
 enum SequentialReaderBuilderInner<R>
@@ -28,6 +30,7 @@ where
 {
     inner: SequentialReaderInner<R>,
     next: Sender<R>,
+    closed: Arc<AtomicBool>,
 }
 
 enum SequentialReaderInner<R>
@@ -60,7 +63,15 @@ impl<R: Read + Send> SequentialReaderBuilder<R> {
     pub fn new(reader: R) -> SequentialReaderBuilder<R> {
         SequentialReaderBuilder {
             inner: SequentialReaderBuilderInner::First(reader),
+            closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Returns a flag that closes the stream: once it is set, every read from a reader of this
+    /// builder fails. Set it when the position in the stream is lost, so that what follows isn't
+    /// read as if it started something new.
+    pub fn close_flag(&self) -> Arc<AtomicBool> {
+        self.closed.clone()
     }
 }
 
@@ -85,11 +96,13 @@ impl<R: Read + Send> Iterator for SequentialReaderBuilder<R> {
             SequentialReaderBuilderInner::First(reader) => Some(SequentialReader {
                 inner: SequentialReaderInner::MyTurn(reader),
                 next: tx,
+                closed: self.closed.clone(),
             }),
 
             SequentialReaderBuilderInner::NotFirst(previous) => Some(SequentialReader {
                 inner: SequentialReaderInner::Waiting(previous),
                 next: tx,
+                closed: self.closed.clone(),
             }),
         }
     }
@@ -112,15 +125,23 @@ impl<W: Write + Send> Iterator for SequentialWriterBuilder<W> {
 
 impl<R: Read + Send> Read for SequentialReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        let mut reader = match self.inner {
-            SequentialReaderInner::MyTurn(ref mut reader) => return reader.read(buf),
-            SequentialReaderInner::Waiting(ref mut recv) => recv.recv().unwrap(),
-            SequentialReaderInner::Empty => unreachable!(),
-        };
+        if let SequentialReaderInner::Waiting(ref recv) = self.inner {
+            let reader = recv.recv().unwrap();
+            self.inner = SequentialReaderInner::MyTurn(reader);
+        }
 
-        let result = reader.read(buf);
-        self.inner = SequentialReaderInner::MyTurn(reader);
-        result
+        // checked once it is our turn: an earlier reader may have closed the stream
+        if self.closed.load(Ordering::Acquire) {
+            return Err(IoError::new(
+                ErrorKind::ConnectionAborted,
+                "the stream was closed by an earlier reader",
+            ));
+        }
+
+        match self.inner {
+            SequentialReaderInner::MyTurn(ref mut reader) => reader.read(buf),
+            _ => unreachable!(),
+        }
     }
 }
 

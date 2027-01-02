@@ -4,7 +4,9 @@ use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::fmt;
 use std::net::SocketAddr;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use crate::util::{EqualReader, FusedReader};
 use crate::{HTTPVersion, Header, Method, Response, StatusCode};
@@ -99,6 +101,100 @@ impl<R> Drop for NotifyOnDrop<R> {
     }
 }
 
+/// How much of a chunked body that the application didn't read is skipped when the request is
+/// dropped. A longer body closes the connection instead, so that a client can't keep the thread
+/// that dropped the request busy.
+const CHUNKED_BODY_SKIP_LIMIT: usize = 256 * 1024;
+
+/// Reads a chunked body, and makes sure that no part of it is parsed as the next request.
+///
+/// When dropped, it reads what is left of the body, as `EqualReader` does for a body with a
+/// `Content-Length`. If the body can't be read to its end, because the decoder failed or more
+/// than `CHUNKED_BODY_SKIP_LIMIT` bytes were left, the next request's position in the stream is
+/// unknown: it then sets `close_connection`, and no more requests are read from the connection.
+struct ChunkedBody<R: Read> {
+    decoder: Decoder<R>,
+    state: ChunkedBodyState,
+    close_connection: Arc<AtomicBool>,
+    // False while a client that sent `Expect: 100-continue` may still be waiting for the
+    // `100 Continue` before it sends the body: skipping the body then would wait for data that
+    // may never come, so the connection is closed instead. Reading the body sends the response.
+    may_skip: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ChunkedBodyState {
+    Reading,
+    // The decoder returned the end of the body. It isn't read again: an older decoder would read
+    // the next request as another body.
+    Finished,
+    // The decoder failed: where it stopped in the stream is unknown.
+    Failed(ErrorKind),
+}
+
+impl<R: Read> ChunkedBody<R> {
+    fn new(decoder: Decoder<R>, close_connection: Arc<AtomicBool>, expects_continue: bool) -> Self {
+        ChunkedBody {
+            decoder,
+            state: ChunkedBodyState::Reading,
+            close_connection,
+            may_skip: !expects_continue,
+        }
+    }
+
+    fn fail(&mut self, kind: ErrorKind) {
+        self.state = ChunkedBodyState::Failed(kind);
+        self.close_connection.store(true, Ordering::Release);
+    }
+}
+
+impl<R: Read> Read for ChunkedBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.may_skip = true;
+        match self.state {
+            ChunkedBodyState::Reading => {}
+            ChunkedBodyState::Finished => return Ok(0),
+            ChunkedBodyState::Failed(kind) => {
+                return Err(IoError::new(kind, "the chunked body could not be read"))
+            }
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        match self.decoder.read(buf) {
+            Ok(0) => {
+                self.state = ChunkedBodyState::Finished;
+                Ok(0)
+            }
+            Ok(read) => Ok(read),
+            Err(err) if err.kind() == ErrorKind::Interrupted => Err(err),
+            Err(err) => {
+                self.fail(err.kind());
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<R: Read> Drop for ChunkedBody<R> {
+    fn drop(&mut self) {
+        let mut buf = [0u8; 8192];
+        let mut skipped = 0;
+
+        while let ChunkedBodyState::Reading = self.state {
+            if !self.may_skip || skipped > CHUNKED_BODY_SKIP_LIMIT {
+                self.fail(ErrorKind::Other);
+                break;
+            }
+            // an error other than `Interrupted` ends the loop by setting `Failed`
+            if let Ok(read) = self.read(&mut buf) {
+                skipped += read;
+            }
+        }
+    }
+}
+
 /// Error that can happen when building a `Request` object.
 #[derive(Debug)]
 pub enum RequestCreationError {
@@ -138,6 +234,7 @@ pub fn new_request<R, W>(
     remote_addr: Option<SocketAddr>,
     mut source_data: R,
     writer: W,
+    close_connection: Arc<AtomicBool>,
 ) -> Result<Request, RequestCreationError>
 where
     R: Read + Send + 'static,
@@ -207,7 +304,12 @@ where
         }
     } else if has_transfer_encoding {
         // `body_framing` checked that the final transfer coding is chunked
-        Box::new(FusedReader::new(Decoder::new(source_data))) as Box<dyn Read + Send + 'static>
+        let body = ChunkedBody::new(
+            Decoder::new(source_data),
+            close_connection,
+            expects_continue,
+        );
+        Box::new(FusedReader::new(body)) as Box<dyn Read + Send + 'static>
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
         // assuming that we have no data

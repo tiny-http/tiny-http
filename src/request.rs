@@ -482,9 +482,9 @@ impl Request {
     /// # Example
     ///
     /// ```no_run
-    /// # extern crate rustc_serialize;
+    /// # extern crate serde_json;
     /// # extern crate tiny_http;
-    /// # use rustc_serialize::json::Json;
+    /// # use serde_json::Value;
     /// # use std::io::Read;
     /// # fn get_content_type(_: &tiny_http::Request) -> &'static str { "" }
     /// # fn main() {
@@ -494,7 +494,7 @@ impl Request {
     /// if get_content_type(&request) == "application/json" {
     ///     let mut content = String::new();
     ///     request.as_reader().read_to_string(&mut content).unwrap();
-    ///     let json: Json = content.parse().unwrap();
+    ///     let json: Value = content.parse().unwrap();
     /// }
     /// # }
     /// ```

@@ -1,5 +1,31 @@
 # Changes
 
+## 0.12.4
+
+This release fixes a way a single request could crash the thread answering it, and replaces an unmaintained dependency
+of the `ssl-rustls` feature. Upgrading is recommended for all users.
+
+* [Ignore a `NaN` weight in the `TE` header](https://github.com/tiny-http/tiny-http/pull/305)
+
+  A `TE` header with a `q=NaN` weight and more than 20 encodings made `Request::respond` panic on Rust 1.81 and later,
+  so one request could bring down the thread answering it
+  ([#303](https://github.com/tiny-http/tiny-http/issues/303), reported by @meng-xu-cs). A `NaN` weight is now ignored.
+  Thanks @EZA2405!
+
+* [Replace the unmaintained `rustls-pemfile` with `rustls-pki-types`](https://github.com/tiny-http/tiny-http/pull/306)
+
+  `rustls-pemfile` is unmaintained ([RUSTSEC-2025-0134](https://rustsec.org/advisories/RUSTSEC-2025-0134)). With
+  `ssl-rustls`, certificates and keys are now parsed by `rustls-pki-types` 1.10.1 or later. `Server::https` no longer
+  panics when the key file has no PKCS#8 or PKCS#1 key: it returns an error, and SEC1 (`EC PRIVATE KEY`) keys are now
+  accepted. The error for a malformed PEM file has a different type and message. The `rustls-pemfile` feature remains
+  but does nothing. Thanks @loorr!
+
+* Test and example fixes: longer timeouts in the promptness tests
+  ([#311](https://github.com/tiny-http/tiny-http/pull/311)), the huge `Content-Length` test on 32-bit targets
+  ([#304](https://github.com/tiny-http/tiny-http/pull/304)), and no more deprecated `rustc-serialize` or old `sha1` in
+  the websockets example ([#307](https://github.com/tiny-http/tiny-http/pull/307),
+  [#308](https://github.com/tiny-http/tiny-http/pull/308)). Thanks @LambdaBytes!
+
 ## 0.12.3
 
 This release fixes a security vulnerability reported by Tjep Meindersma (Multivis.AI B.V.). All earlier versions are

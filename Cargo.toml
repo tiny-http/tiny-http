@@ -33,7 +33,7 @@ native-tls = { version = "0.2", optional = true }
 
 [dev-dependencies]
 rustc-serialize = "0.3"
-sha1 = "0.6.0"
+sha1 = "0.10.0"
 fdlimit = "0.1"
 
 [package.metadata.docs.rs]

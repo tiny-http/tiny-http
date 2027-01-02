@@ -229,7 +229,8 @@ fn unread_body_with_huge_content_length_does_not_allocate_it() {
 
     write!(
         client,
-        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9223372036854775807\r\n\r\n"
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        isize::MAX
     )
     .unwrap();
     // No body follows. Closing the write half lets the server's drain reach end of stream.
